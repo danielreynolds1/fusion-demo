@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Http;
@@ -24,13 +26,19 @@ public static class Extensions
         builder.ConfigureOpenTelemetry(name, version);
 
         builder.AddDefaultHealthChecks();
-
         builder.Services.AddServiceDiscovery();
 
+        builder.Services.AddTransient<GraphQLRetryHandler>();
         builder.Services.ConfigureHttpClientDefaults(http =>
         {
             // Turn on resilience by default
-            http.AddStandardResilienceHandler(x => x.AttemptTimeout.Timeout = TimeSpan.FromSeconds(10));
+            http.AddStandardResilienceHandler(x =>
+            {
+                // Append our custom condition to the default HTTP transient error predicates
+                x.Retry.ShouldHandle = arguments => ValueTask.FromResult(arguments.Outcome.Result?.Headers.Contains("X-GraphQL-Retry") ?? false);
+                x.AttemptTimeout.Timeout = TimeSpan.FromSeconds(10);
+            });
+            http.AddHttpMessageHandler<GraphQLRetryHandler>();
 
             // Turn on service discovery by default
             http.AddServiceDiscovery();
@@ -199,5 +207,116 @@ public static class Extensions
                     }
                 }
             });
+    }
+}
+
+file sealed class GraphQLRetryHandler : DelegatingHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var response = await base.SendAsync(request, cancellationToken);
+
+        if (response.IsSuccessStatusCode &&
+            response.Content?.Headers.ContentType?.MediaType is "application/json" or "application/graphql-response+json")
+        {
+            await response.Content.LoadIntoBufferAsync(cancellationToken);
+            var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+           
+            ReadOnlySpan<byte> jsonSpan;
+            byte[]? rentedBuffer = null;
+
+            // Attempt to get the buffer directly from the MemoryStream (Zero allocations)
+            if (stream is MemoryStream ms && ms.TryGetBuffer(out ArraySegment<byte> segment))
+            {
+                jsonSpan = segment.AsSpan();
+            }
+            else
+            {
+                // Fallback: Rent a buffer, read, and return it (Sensible pooling)
+                rentedBuffer = ArrayPool<byte>.Shared.Rent((int)stream.Length);
+                var bytesRead = await stream.ReadAsync(rentedBuffer, cancellationToken);
+                jsonSpan = rentedBuffer.AsSpan(0, bytesRead);
+            }
+
+            try
+            {
+                if (HasGraphQLErrors(jsonSpan))
+                {
+                    response.Headers.Add("X-GraphQL-Retry", "true");
+                }
+            }
+            catch (JsonException)
+            {
+                // Not valid JSON, ignore
+            }
+            finally
+            {
+                if (rentedBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rentedBuffer);
+                }
+               
+                if (stream.CanSeek)
+                {
+                    stream.Position = 0;
+                }
+            }
+        }
+
+        return response;
+    }
+    
+    private static bool HasGraphQLErrors(ReadOnlySpan<byte> jsonSpan)
+    {
+        var reader = new Utf8JsonReader(jsonSpan);
+
+        // Read the opening root object '{'
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+        {
+            return false;
+        }
+
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndObject)
+            {
+                break; // Reached the end of the JSON root
+            }
+
+            if (reader.TokenType == JsonTokenType.PropertyName)
+            {
+                // Compare byte-by-byte without allocating a string
+                if (reader.ValueTextEquals("errors"u8))
+                {
+                    // Move to the property value
+                    if (!reader.Read())
+                    {
+                        break;
+                    }
+
+                    // Ensure it is an array
+                    if (reader.TokenType != JsonTokenType.StartArray)
+                    {
+                        return false;
+                    }
+
+                    // Move to the first element in the array
+                    if (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                    {
+                        // The array has at least 1 item!
+                        return true;
+                    }
+
+                    // If "errors" is null, or an empty array, stop searching.
+                    return false;
+                }
+
+                // This is the magic! If the property is "data", this single call
+                // skips the entire massive tree of data without evaluating it.
+                reader.Skip();
+            }
+        }
+
+        return false;
     }
 }

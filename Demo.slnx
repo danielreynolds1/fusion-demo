@@ -1,5 +1,7 @@
 <Solution>
   <Folder Name="/src/">
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Packages.props" />
     <Project Path="src/AppHost/Demo.AppHost.csproj" />
     <Project Path="src/LoadGenerator/LoadGenerator.csproj" />
   </Folder>

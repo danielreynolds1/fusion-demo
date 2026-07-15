@@ -1,4 +1,5 @@
 ﻿using GreenDonut.Data;
+using HotChocolate.Resolvers;
 using HotChocolate.Types.Pagination;
 
 namespace Demo.Products.Types;
@@ -22,6 +23,7 @@ public static partial class ProductQueries
         double? maxPrice,
         PagingArguments arguments,
         ProductContext context,
+        IResolverContext resolverContext,
         CancellationToken cancellationToken)
     {
         IQueryable<Product> query = context.Products;
@@ -42,6 +44,11 @@ public static partial class ProductQueries
             var p = maxPrice.Value;
             query = query.Where(t => t.Price <= p);
         }
+        
+        resolverContext.ReportError(new Error
+        {
+            Message = "This is a test message",
+        });
 
         return await query
                 .OrderBy(t => t.Name)

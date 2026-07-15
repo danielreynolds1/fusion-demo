@@ -59,6 +59,7 @@ builder
         {
             o.CollectOperationPlanTelemetry = true;
             o.AllowOperationPlanRequests = true;
+            o.IncludeExceptionDetails = true;
         })
     .AddInstrumentation()
     .AddMcp()
